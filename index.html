@@ -44,9 +44,13 @@ td input { width:84px; text-align:center; }
 .total { font-size:21px; font-weight:700; }
 tr.win { background:#eff5fd; }
 tr.win .rank { font-weight:700; color:var(--main); }
+.auth { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+.auth input { width:130px; border:1px solid #97a8c0; border-radius:8px; padding:7px 10px; }
+[hidden] { display:none !important; }
+td select:disabled, td input:disabled { opacity:1; color:var(--ink); border-color:transparent; background:transparent; appearance:none; text-align:center; text-align-last:center; }
 #reset.sure { background:var(--warn); color:#fff; border-color:var(--warn); }
 @media (max-width:600px) { .podium { grid-template-columns:1fr; } }
-@media print { .tabs, .tools, #msg, .note { display:none; } body { background:#fff; } }
+@media print { .tabs, .tools, .auth, #msg, .note { display:none; } body { background:#fff; } }
 </style>
 </head>
 <body>
@@ -63,10 +67,17 @@ tr.win .rank { font-weight:700; color:var(--main); }
   <section class="podium" id="podium" aria-live="polite"></section>
   <div id="notes"></div>
 
-  <div class="bar"><h2>점수 입력</h2>
-    <div class="tools"><button id="saveFile">파일로 저장</button><button id="openFile">불러오기</button><button id="reset"></button></div></div>
+  <div class="bar"><h2 id="tableTitle">반별 점수</h2>
+    <div class="tools" id="tools" hidden><button id="saveFile">파일로 저장</button><button id="openFile">불러오기</button><button id="reset"></button></div></div>
   <input type="file" id="file" accept=".csv" hidden>
+  <form class="auth" id="loginForm">
+    <label for="pw">점수 입력 비밀번호</label>
+    <input type="password" id="pw" inputmode="numeric" autocomplete="off" required>
+    <button id="loginBtn">입력 시작</button>
+  </form>
+  <div class="auth" id="editorBar" hidden><strong>입력 모드</strong><button id="logout">입력 마치기</button></div>
   <p class="status" id="msg" role="status"></p>
+  <p class="status" id="sync" role="status">점수를 불러오는 중입니다.</p>
   <div class="wrap">
     <table>
       <thead><tr><th>반</th><th id="sportHead"></th><th id="sportPts"></th><th>맞추기 아이오<br>맞춘 문제 수 (1개 1점)</th><th>합계</th><th>순위</th></tr></thead>
@@ -76,6 +87,7 @@ tr.win .rank { font-weight:700; color:var(--main); }
 </main>
 
 <script>
+const API = "https://script.google.com/macros/s/AKfycbxbJp0B8qgXiLH1ao6lhomyDAsmD7_TaZO9pr8-d50RNWrDqp7XBl-bC1cF8WWQAoRUcg/exec"; // 점수 저장 서버(Google Apps Script) 주소
 // ----- 설정: 종목, 배점, 상품을 바꾸려면 여기만 고치면 됩니다 -----
 const CLASSES = 8;
 const SPORT = { 1: "풋살", 2: "농구" };
@@ -87,22 +99,88 @@ const TEAM = { 1: 1, 2: 2 }; // 한 팀을 이루는 반 수 = 같은 등수를 
 const PRIZES = ["싸이버거 세트", "이삭토스트 햄치즈토스트", "포키"];
 // ---------------------------------------------------------------
 
-const KEY = "class-score-v1";
 const $ = id => document.getElementById(id);
 const blank = () => ({ cls: Array.from({ length: CLASSES }, () => ({ place: "", quiz: "" })), first: [] });
 let state = { grade: 1, 1: blank(), 2: blank() };
-let saveFailed = false;
-try {
-  const saved = JSON.parse(localStorage.getItem(KEY));
-  if (saved && saved[1] && saved[2]) state = saved;
-  // 배점표에 없는 등수가 저장되어 있으면 비움
-  for (const gr of [1, 2]) for (const c of state[gr].cls)
-    if (c.place > POINTS[gr].length) { c.place = ""; state[gr].first = []; }
-} catch (e) { /* 저장된 값이 없거나 읽을 수 없으면 빈 상태로 시작 */ }
+let rev = -1;          // 서버 점수의 버전. -1이면 아직 불러오지 못함
+let pending = [];      // 서버에 아직 저장되지 않은 변경
+let sending = 0;       // 전송 중인 변경 개수
+let token = null;
+try { token = sessionStorage.getItem("score-token"); } catch (e) { /* 저장소를 못 쓰면 매번 로그인 */ }
+const canEdit = () => !!token && rev >= 0;
 
-function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(state)); saveFailed = false; }
-  catch (e) { saveFailed = true; }
+function applyOp(o) {
+  const g = state[o.g];
+  if (o.type === "cell") {
+    if (g.cls[o.i][o.field] !== o.v) { g.cls[o.i][o.field] = o.v; g.first = []; }
+  } else if (o.type === "first") g.first = o.first.slice();
+  else state[o.g] = JSON.parse(JSON.stringify(o.data));
+}
+function edit(...ops) {
+  ops.forEach(applyOp);
+  pending.push(...ops);
+  render(); flushSoon();
+}
+// 서버 점수를 받아들이고, 아직 저장되지 않은 내 변경을 그 위에 다시 적용
+function accept(data) {
+  if (data.rev < rev) return;
+  rev = data.rev;
+  state[1] = data[1]; state[2] = data[2];
+  pending.forEach(applyOp);
+  render();
+}
+async function call(body) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = body
+      ? await fetch(API, { method: "POST", body: JSON.stringify(body), signal: ctl.signal })
+      : await fetch(API + "?t=" + Date.now(), { signal: ctl.signal });
+    if (!res.ok) throw new Error(res.status);
+    return await res.json();
+  } finally { clearTimeout(timer); }
+}
+const clock = () => new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+let flushTimer = 0;
+function flushSoon(ms = 600) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, ms); $("sync").textContent = "저장 중입니다."; }
+async function flush() {
+  if (sending || !pending.length || !token) return;
+  sending = Math.min(pending.length, 200);
+  try {
+    const r = await call({ action: "save", token, ops: pending.slice(0, sending) });
+    if (r.ok) { pending.splice(0, sending); accept(r); }
+    else if (r.error === "auth") { setToken(null); $("msg").textContent = "로그인 시간이 지났습니다. 비밀번호를 다시 입력하면 저장하지 못한 점수까지 저장됩니다."; }
+    else if (r.error === "bad") { pending.splice(0, sending); rev = -1; $("msg").textContent = "저장할 수 없는 값이 있어 서버 점수로 되돌렸습니다."; refresh(); }
+    else throw new Error(r.error);
+    $("sync").textContent = pending.length ? "아직 저장되지 않은 점수가 있습니다." : `모두 저장됨 (${clock()})`;
+    sending = 0;
+    if (pending.length && token) flushSoon(0);
+  } catch (e) {
+    sending = 0;
+    flushSoon(4000);
+    $("sync").textContent = "저장하지 못했습니다. 창을 닫지 마세요. 자동으로 다시 시도합니다.";
+  }
+}
+let refreshTimer = 0;
+async function refresh() {
+  clearTimeout(refreshTimer);
+  try {
+    if (!document.hidden && !sending) {
+      const r = await call();
+      if (!r.ok) throw new Error(r.error);
+      accept(r);
+      if (!pending.length) $("sync").textContent = `최신 점수입니다 (${clock()} 확인)`;
+    }
+  } catch (e) {
+    if (!pending.length) $("sync").textContent = rev < 0 ? "점수를 불러오지 못했습니다. 자동으로 다시 시도합니다." : "연결이 끊겨 이전 점수를 보여주고 있습니다. 자동으로 다시 시도합니다.";
+  }
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(refresh, (token ? 10000 : 20000) + Math.random() * 3000);
+}
+function setToken(t) {
+  token = t;
+  try { t ? sessionStorage.setItem("score-token", t) : sessionStorage.removeItem("score-token"); } catch (e) { /* 이 탭에서만 유지 */ }
+  render();
 }
 
 function compute(g, gr) {
@@ -129,15 +207,26 @@ function buildRows() {
     <td class="sport"></td>
     <td><input data-i="${i}" inputmode="numeric" maxlength="3" autocomplete="off" aria-label="${i + 1}반 맞춘 문제 수"></td>
     <td class="total"></td><td class="rank"></td></tr>`).join("");
-  document.querySelectorAll("#rows select").forEach((s, i) => s.value = g.cls[i].place);
-  document.querySelectorAll("#rows input").forEach((s, i) => s.value = g.cls[i].quiz);
 }
 
+let shownNotes = "";
 function render() {
   const g = state[state.grade], { list, active } = compute(g, state.grade);
   document.querySelectorAll("#tabs button").forEach(b =>
     b.setAttribute("aria-pressed", String(Number(b.dataset.grade) === state.grade)));
   disarm();
+  const editing = canEdit();
+  $("tools").hidden = $("editorBar").hidden = !editing;
+  $("loginForm").hidden = !!token;
+  $("tableTitle").textContent = editing ? "점수 입력" : "반별 점수";
+  const show = field => (el, i) => {
+    el.disabled = !editing;
+    // 입력 중인 칸은 다른 사람의 변경으로 덮어쓰지 않음
+    if (el !== document.activeElement && el.value !== g.cls[i][field]) el.value = g.cls[i][field];
+  };
+  document.querySelectorAll("#rows select").forEach(el => el.options[0].text = editing ? "선택" : "-");
+  document.querySelectorAll("#rows select").forEach(show("place"));
+  document.querySelectorAll("#rows input").forEach(show("quiz"));
 
   const filled = g.cls.reduce((n, c) => n + (c.place !== "") + (c.quiz !== ""), 0);
   const all = CLASSES * 2;
@@ -163,7 +252,7 @@ function render() {
   });
 
   let notes = "";
-  if (saveFailed) notes += `<div class="note">이 브라우저에서 자동 저장이 되지 않습니다. 창을 닫으면 점수가 사라집니다.</div>`;
+  if (editing) {
   for (const p of [...new Set(places)].filter(isDup).sort())
     notes += `<div class="note">${SPORT[state.grade]} ${p}등이 ${places.flatMap((x, i) => x === p ? i + 1 + "반" : []).join(", ")}에 입력되었습니다. 같은 등수는 ${TEAM[state.grade]}개 반까지만 가능합니다.</div>`;
   // 동점 처리는 점수가 모두 입력된 뒤에만 안내
@@ -173,7 +262,9 @@ function render() {
       tie.map(r => `<button data-pick="${r.i}">${r.i + 1}반을 ${k}등으로</button>`).join("")}</div>`;
   }
   if (g.first.length) notes += `<div class="note">동점인 반의 순위를 직접 정했습니다. <button data-undo>동점 결정 취소</button></div>`;
-  $("notes").innerHTML = notes;
+  }
+  // 내용이 같으면 그대로 둠 (누르는 중인 버튼이 바뀌지 않도록)
+  if (notes !== shownNotes) $("notes").innerHTML = shownNotes = notes;
 }
 
 function disarm() {
@@ -181,13 +272,7 @@ function disarm() {
   $("reset").textContent = `${state.grade}학년 점수 초기화`;
 }
 
-function change(i, field, value) {
-  const g = state[state.grade];
-  g.cls[i][field] = value;
-  g.first = []; // 점수가 바뀌면 이전 동점 결정은 무효
-  save(); render();
-  $("msg").textContent = saveFailed ? "" : "자동 저장됨";
-}
+const change = (i, field, v) => edit({ type: "cell", g: state.grade, i: Number(i), field, v });
 
 $("rows").addEventListener("change", e => {
   if (e.target.matches("select")) change(e.target.dataset.i, "place", e.target.value);
@@ -199,6 +284,7 @@ $("rows").addEventListener("input", e => {
   if (e.target.value !== v) e.target.value = v;
   change(e.target.dataset.i, "quiz", v);
 });
+$("rows").addEventListener("focusout", () => setTimeout(render));
 $("rows").addEventListener("keydown", e => {
   if (e.key !== "Enter" || !e.target.matches("input")) return;
   const next = document.querySelectorAll("#rows input")[Number(e.target.dataset.i) + 1];
@@ -207,14 +293,13 @@ $("rows").addEventListener("keydown", e => {
 $("tabs").addEventListener("click", e => {
   if (!e.target.dataset.grade) return;
   state.grade = Number(e.target.dataset.grade);
-  save(); buildRows(); render();
+  buildRows(); render();
 });
 $("notes").addEventListener("click", e => {
   const g = state[state.grade];
-  if (e.target.dataset.pick !== undefined) g.first.push(Number(e.target.dataset.pick));
-  else if (e.target.dataset.undo !== undefined) g.first = [];
-  else return;
-  save(); render();
+  if (!canEdit()) return;
+  if (e.target.dataset.pick !== undefined) edit({ type: "first", g: state.grade, first: [...g.first, Number(e.target.dataset.pick)] });
+  else if (e.target.dataset.undo !== undefined) edit({ type: "first", g: state.grade, first: [] });
 });
 $("reset").addEventListener("click", () => {
   if (!$("reset").classList.contains("sure")) {
@@ -222,8 +307,7 @@ $("reset").addEventListener("click", () => {
     $("reset").textContent = `한 번 더 누르면 ${state.grade}학년 점수가 모두 지워집니다`;
     return;
   }
-  state[state.grade] = blank();
-  save(); buildRows(); render();
+  edit({ type: "grade", g: state.grade, data: blank() });
 });
 $("reset").addEventListener("blur", disarm);
 
@@ -256,7 +340,7 @@ function fromCSV(text) {
   return next;
 }
 let before = null;
-function defaultMsg() { $("msg").textContent = saveFailed ? "" : "입력하면 이 브라우저에 자동 저장됩니다."; }
+const replaceAll = s => edit({ type: "grade", g: 1, data: s[1] }, { type: "grade", g: 2, data: s[2] });
 $("saveFile").addEventListener("click", () => {
   const d = new Date(), two = n => String(n).padStart(2, "0");
   const a = document.createElement("a");
@@ -277,16 +361,37 @@ $("file").addEventListener("change", async () => {
   $("file").value = "";
   const next = fromCSV(text);
   if (!next) { $("msg").textContent = "이 프로그램에서 저장한 점수 파일이 아니거나 내용이 잘못되었습니다. 현재 점수는 그대로입니다."; return; }
-  before = state; state = next;
-  save(); buildRows(); render();
+  if (!canEdit()) return;
+  before = JSON.parse(JSON.stringify(state));
+  replaceAll(next);
   $("msg").innerHTML = `1·2학년 점수를 불러왔습니다. <button id="undoLoad">불러오기 전으로 되돌리기</button>`;
 });
 $("msg").addEventListener("click", e => {
   if (e.target.id !== "undoLoad") return;
-  state = before; save(); buildRows(); render(); defaultMsg();
+  if (!canEdit()) return;
+  replaceAll(before); $("msg").textContent = "";
 });
 
-save(); buildRows(); render(); defaultMsg();
+// ----- 입력 권한 -----
+$("loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("loginBtn").disabled = true;
+  $("msg").textContent = "확인 중입니다.";
+  try {
+    const r = await call({ action: "login", password: $("pw").value.trim() });
+    if (r.ok) { setToken(r.token); $("msg").textContent = ""; if (pending.length) flushSoon(0); refresh(); }
+    else $("msg").textContent = { password: "비밀번호가 맞지 않습니다.", locked: "여러 번 틀려 잠겼습니다. 10분 뒤에 다시 시도하세요." }[r.error] || "로그인하지 못했습니다. 다시 시도하세요.";
+  } catch (err) { $("msg").textContent = "서버에 연결하지 못했습니다. 다시 시도하세요."; }
+  $("pw").value = ""; $("loginBtn").disabled = false;
+});
+$("logout").addEventListener("click", () => {
+  if (pending.length) { $("msg").textContent = "아직 저장 중인 점수가 있습니다. 저장된 뒤에 다시 누르세요."; return; }
+  setToken(null); $("msg").textContent = "";
+});
+window.addEventListener("beforeunload", e => { if (pending.length) e.preventDefault(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+
+buildRows(); render(); refresh();
 </script>
 </body>
 </html>
